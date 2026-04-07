@@ -1,0 +1,129 @@
+#include <Servo.h>
+#include <SPI.h>
+#include <RF24.h>
+#include <TinyGPSPlus.h>
+#include <HardwareSerial.h>
+
+
+// --- PIN CONFIGURATION ---
+#define CE_PIN 9
+#define CSN_PIN 10
+#define SCK_PIN 12
+#define MISO_PIN 13
+#define MOSI_PIN 11
+
+
+// NEW MOTOR PINS (Moved to avoid GPS/PSRAM conflict)
+#define MOTOR_ENA 16
+#define MOTOR_IN1 1   // Changed from 17
+#define MOTOR_IN2 2   // Changed from 18
+#define LED_PIN 14
+static const int servoPin = 5;
+
+
+// GPS PINS
+#define RXD2 18
+#define TXD2 17
+#define GPS_BAUD 9600
+
+
+RF24 radio(CE_PIN, CSN_PIN);
+TinyGPSPlus gps;
+Servo servo1;
+uint8_t address[][6] = { "NODE1", "NODE2" };
+
+
+struct ControlPayload {
+  int steer;
+  int speed;
+  int dir;
+  int clutch; // Matching your Python 'iiii' format
+};
+
+
+struct GpsPayload {
+  float lat;
+  float lng;
+  int sats;
+};
+
+
+ControlPayload rxData;
+GpsPayload txGps = {0.0, 0.0, 0};
+
+
+void setup() {
+  Serial.begin(115200);
+  Serial2.begin(GPS_BAUD, SERIAL_8N1, RXD2, TXD2);
+
+
+  pinMode(MOTOR_ENA, OUTPUT);
+  pinMode(MOTOR_IN1, OUTPUT);
+  pinMode(MOTOR_IN2, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+ 
+  servo1.attach(servoPin);
+  SPI.begin(SCK_PIN, MISO_PIN, MOSI_PIN, CSN_PIN);
+
+
+  if (!radio.begin()) {
+    Serial.println("NRF24 Error!");
+    while (1);
+  }
+
+
+  radio.setDataRate(RF24_250KBPS);
+  radio.setChannel(76);
+  radio.enableAckPayload(); // CRITICAL for 2-way
+  radio.openReadingPipe(1, address[1]);
+  radio.startListening();
+
+
+  // Load initial blank GPS data into the buffer
+  radio.writeAckPayload(1, &txGps, sizeof(txGps));
+}
+
+
+void loop() {
+  // 1. Feed GPS data
+  while (Serial2.available() > 0) {
+    gps.encode(Serial2.read());
+  }
+
+
+  // 2. Handle Radio Comms
+  if (radio.available()) {
+    radio.read(&rxData, sizeof(rxData));
+
+
+    // Prepare GPS data for the NEXT acknowledgment
+    if (gps.location.isValid()) {
+      txGps.lat = (float)gps.location.lat();
+      txGps.lng = (float)gps.location.lng();
+      txGps.sats = gps.satellites.value();
+    }
+    radio.writeAckPayload(1, &txGps, sizeof(txGps));
+
+
+    // 3. Control Actuators
+    int ServoSteer = map(rxData.steer, 0, 180, 180, 0);
+    servo1.write(ServoSteer);
+
+
+    if (rxData.dir == 1) { // Forward
+      digitalWrite(MOTOR_IN1, HIGH);
+      digitalWrite(MOTOR_IN2, LOW);
+      analogWrite(MOTOR_ENA, rxData.speed);
+    } else if (rxData.dir == 2) { // Backward
+      digitalWrite(MOTOR_IN1, LOW);
+      digitalWrite(MOTOR_IN2, HIGH);
+      analogWrite(MOTOR_ENA, rxData.speed);
+    } else {
+      digitalWrite(MOTOR_IN1, LOW);
+      digitalWrite(MOTOR_IN2, LOW);
+      analogWrite(MOTOR_ENA, 0);
+    }
+  }
+}
+
+
